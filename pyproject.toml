@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "liveinfer"
+version = "0.1.0"
+description = "Engine-agnostic, zero-overhead sub-second live hot-reload runtime and Recursive Self-Improvement (RSI) optimization framework for LLM inference engines."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Hao Liu" },
+]
+keywords = [
+  "llm-inference",
+  "hot-reload",
+  "cuda-graphs",
+  "triton",
+  "recursive-self-improvement",
+  "agent-skills",
+  "pytorch",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.optional-dependencies]
+torch = ["torch>=2.3"]
+dev = ["torch>=2.3"]
+
+[project.scripts]
+liveinfer-ctrl = "liveinfer.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/liuhao-labs/LiveInfer"
+Repository = "https://github.com/liuhao-labs/LiveInfer"
+"Flagship Engine (gb10infer)" = "https://github.com/liuhao-labs/gb10infer"
+
+[tool.setuptools.packages.find]
+where = ["src"]
