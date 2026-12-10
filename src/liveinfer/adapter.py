@@ -31,6 +31,9 @@ class ReloadPolicy:
         cycle_priority: Optional deterministic tie-break ordering if top-level import cycles exist.
         live_config: Mapping of live-mutable engine attribute name -> ConfigSpec.
         skip_attr_names: Instance attribute names skipped during BFS object-rebind discovery.
+        scoped_discovery: When True, resolve only `reloadable_modules | pinned_modules` directly
+            instead of recursively globbing the entire package tree (recommended for large engines
+            such as vLLM with 2,000+ Python files).
     """
 
     package_name: str
@@ -43,6 +46,7 @@ class ReloadPolicy:
         "graphs", "_greedy_graphs", "_draft_tail_graphs", "_tokenizer", "tokenizer",
         "expert_parallel", "parallel",
     })
+    scoped_discovery: bool = False
 
     @property
     def reloadable_modules(self) -> frozenset[str]:
@@ -67,6 +71,14 @@ class EngineAdapter(Protocol):
 
     def clear_cuda_graphs(self) -> int:
         """Safely release captured CUDA Graphs and recreate private graph pools without touching weights."""
+        ...
+
+    def recapture_cuda_graphs(self) -> int:
+        """Optionally re-capture CUDA Graphs eagerly after class rebinding (returns count or 0 for lazy engines)."""
+        ...
+
+    def rebind_roots(self) -> list[Any]:
+        """Return root live objects traversed during BFS class rebinding."""
         ...
 
     def snapshot_live_config(self) -> dict[str, Any]:
@@ -154,6 +166,14 @@ class DefaultPyTorchAdapter:
                     for attr in present_pools:
                         setattr(runner, attr, torch.cuda.graph_pool_handle())
         return cleared
+
+    def recapture_cuda_graphs(self) -> int:
+        """Default no-op for lazy-capture engines (override for eager-capture runtimes like vLLM)."""
+        return 0
+
+    def rebind_roots(self) -> list[Any]:
+        """Default BFS root for live object class rebinding."""
+        return [self.engine]
 
     def snapshot_live_config(self) -> dict[str, Any]:
         return {k: getattr(self.engine, k) for k in self.policy.live_config if hasattr(self.engine, k)}

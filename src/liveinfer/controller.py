@@ -57,10 +57,13 @@ def _compute_identity(file_hashes: dict[str, str], live_config: dict[str, Any]) 
     return h.hexdigest()[:16]
 
 
-def _collect_rebind_targets(root: Any, target_modules: set[str], skip_attrs: frozenset[str]) -> list[tuple[Any, type]]:
+def _collect_rebind_targets(
+    roots: Any | list[Any], target_modules: set[str], skip_attrs: frozenset[str]
+) -> list[tuple[Any, type]]:
     visited: set[int] = set()
     targets: list[tuple[Any, type]] = []
-    queue: deque[Any] = deque([root])
+    root_items = roots if isinstance(roots, list) else [roots]
+    queue: deque[Any] = deque(root_items)
     while queue:
         obj = queue.popleft()
         if isinstance(obj, _SKIP_TRAVERSE_TYPES):
@@ -130,10 +133,26 @@ class HotReloadController:
         self.adapter = adapter
         self.policy: ReloadPolicy = adapter.policy
         self.source_root: Path = adapter.source_root
-        self.files = discover_package_files(self.source_root, self.policy.package_name)
+        self.files = self._discover_files()
         self.generation = 0
         self.history: list[ReloadSnapshot] = []
         self._record_initial_snapshot()
+
+    def _discover_files(self) -> dict[str, Path]:
+        only = (
+            (self.policy.reloadable_modules | self.policy.pinned_modules)
+            if self.policy.scoped_discovery
+            else None
+        )
+        return discover_package_files(self.source_root, self.policy.package_name, only_modules=only)
+
+    def _rebind_roots(self) -> list[Any]:
+        fn = getattr(self.adapter, "rebind_roots", None)
+        return list(fn()) if callable(fn) else [self.adapter.engine]
+
+    def _recapture_graphs(self) -> int:
+        fn = getattr(self.adapter, "recapture_cuda_graphs", None)
+        return int(fn()) if callable(fn) else 0
 
     def _record_initial_snapshot(self) -> None:
         hashes = _hash_files(self.files)
@@ -181,7 +200,7 @@ class HotReloadController:
 
     def status(self) -> dict[str, Any]:
         cur = self.current
-        self.files = discover_package_files(self.source_root, self.policy.package_name)
+        self.files = self._discover_files()
         disk_hashes = _hash_files(self.files)
         pending = sorted(m for m, h in disk_hashes.items() if cur.file_hashes.get(m) != h)
         return {
@@ -205,7 +224,7 @@ class HotReloadController:
         force: bool = False,
     ) -> dict[str, Any]:
         """Compute ChangeSet, Action Ladder rung, and topological reload order without mutating state."""
-        self.files = discover_package_files(self.source_root, self.policy.package_name)
+        self.files = self._discover_files()
         disk_hashes = _hash_files(self.files)
         cur_hashes = self.current.file_hashes
 
@@ -245,7 +264,7 @@ class HotReloadController:
         )
         rung = 2 if recapture else 1
         targets = (
-            _collect_rebind_targets(self.adapter.engine, set(reload_order), self.policy.skip_attr_names)
+            _collect_rebind_targets(self._rebind_roots(), set(reload_order), self.policy.skip_attr_names)
             if reload_order
             else []
         )
@@ -325,6 +344,7 @@ class HotReloadController:
             self.adapter.apply_live_config(prev_config)
         if recapture:
             self.adapter.clear_cuda_graphs()
+            self._recapture_graphs()
 
     def apply(
         self,
@@ -380,7 +400,7 @@ class HotReloadController:
 
         prev_sys: dict[str, types.ModuleType | None] = {m: sys.modules.get(m) for m in reload_order}
         rebind_targets = (
-            _collect_rebind_targets(self.adapter.engine, set(reload_order), self.policy.skip_attr_names)
+            _collect_rebind_targets(self._rebind_roots(), set(reload_order), self.policy.skip_attr_names)
             if reload_order
             else []
         )
@@ -432,6 +452,7 @@ class HotReloadController:
 
         t_swap0 = time.perf_counter()
         graphs_cleared = 0
+        graphs_recaptured = 0
         try:
             if recapture:
                 graphs_cleared = self.adapter.clear_cuda_graphs()
@@ -439,6 +460,8 @@ class HotReloadController:
                 obj.__class__ = new_cls
             if cfg_updates:
                 self.adapter.apply_live_config(cfg_updates)
+            if recapture:
+                graphs_recaptured = self._recapture_graphs()
         except Exception as err:
             self._restore_state(prev_sys, rebind_targets, prev_config, recapture)
             return {
@@ -506,6 +529,7 @@ class HotReloadController:
             "reload_order": reload_order,
             "rebound_objects": len(rebind_plan),
             "graphs_cleared": graphs_cleared,
+            "graphs_recaptured": graphs_recaptured,
             "config_updates": cfg_updates,
             "verified_tokens": verified_out,
             "prepare_ms": round(prepare_ms, 2),
@@ -551,7 +575,7 @@ class HotReloadController:
             for k in self.policy.live_config
         )
         rebind_targets = (
-            _collect_rebind_targets(self.adapter.engine, diff_mods, self.policy.skip_attr_names)
+            _collect_rebind_targets(self._rebind_roots(), diff_mods, self.policy.skip_attr_names)
             if diff_mods
             else []
         )
@@ -572,6 +596,7 @@ class HotReloadController:
                     rebound += 1
         if target.live_config:
             self.adapter.apply_live_config(target.live_config)
+        graphs_recaptured = self._recapture_graphs() if recapture else 0
 
         idx = self.history.index(target)
         self.history = self.history[: idx + 1]
@@ -583,6 +608,7 @@ class HotReloadController:
             "restored_modules": sorted(diff_mods),
             "rebound_objects": rebound,
             "graphs_cleared": graphs_cleared,
+            "graphs_recaptured": graphs_recaptured,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "vram": _vram_stats_mib(self.adapter.device()),
         }

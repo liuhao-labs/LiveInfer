@@ -68,7 +68,8 @@ LiveInfer 将**长生命周期显存状态**（权重、KV/PLE 缓存、常驻�
                                   ▼
   ┌───────────────────────────────────────────────────────────────────────────┐
   │ EngineAdapter 协议（每个推理引擎仅需 ~20–80 行适配代码）                  │
-  │  • GenericPyTorchAdapter（任意 PyTorch / Triton 推理引擎通用接入）        │
+  │  • VLLMAdapter（原生支持 vLLM V1：CudaGraphManager / CUDAGraphWrapper）   │
+  │  • GenericPyTorchAdapter（任意自研 PyTorch / Triton 推理引擎通用接入）    │
   │  • GB10InferAdapter（liuhao-labs/gb10infer 旗舰参考适配器）               │
   │  • GPU 模型权重与 KV Cache 指针全程 100% 驻留显存不变                     │
   └───────────────────────────────────────────────────────────────────────────┘
@@ -98,11 +99,11 @@ PYTHONPATH=src:examples python3 examples/toy_live_engine/run_demo.py
 LiveInfer demo completed cleanly!
 ```
 
-运行全部单元测试与端到端集成测试（涵盖 AST DAG、Rung 0/1/2、5 类故障注入、HTTP 并发排水、CLI 与 Skill 评测脚本）：
+运行全部单元测试与端到端集成测试（涵盖 AST DAG、vLLM 按需扫描与主动重捕图、Rung 0/1/2、5 类故障注入、HTTP 并发排水、CLI 与 Skill 评测脚本）：
 
 ```bash
-PYTHONPATH=src:examples:. python3 -m unittest -v tests.test_liveinfer
-# Ran 5 tests in 3.858s — OK
+PYTHONPATH=src:examples:. python3 -m unittest -v tests.test_liveinfer tests.test_vllm_adapter
+# Ran 8 tests — OK
 ```
 
 ---
@@ -156,6 +157,54 @@ liveinfer-ctrl --url http://127.0.0.1:18347 rollback --generation 0
 ```
 
 如需自定义 CUDA Graph pool 回收或隐藏冒烟校验对监控指标的影响，可继承 `DefaultPyTorchAdapter`——完整生产示例见 [`GB10InferAdapter`](src/liveinfer/adapters/gb10infer_adapter.py)（约 80 行）。
+
+---
+
+## 原生支持 vLLM V1（`VLLMAdapter` & `VLLMLiveEngine`）
+
+LiveInfer 内置原生 [`VLLMAdapter`](src/liveinfer/adapters/vllm_adapter.py) 与 [`VLLMLiveEngine`](src/liveinfer/adapters/vllm_adapter.py)，可直接将 **vLLM V1**（`VLLM_ENABLE_V1_MULTIPROCESSING=0`）升级为亚秒级进程内热更新运行时：
+
+- **按需极速扫描（`< 1 ms`）**：自动遍历当前加载模型的 `nn.Module` 树与 MRO 基类（`Scheduler` / `AsyncScheduler`、`Sampler`、当前模型及各 Layer 模块），无需全盘扫描 vLLM 的 2,000+ 无关源文件。
+- **零泄漏 CUDA Graph 清图与主动重捕**：同时兼容 vLLM 0.24+ `ModelCudaGraphManager` 与经典 `CUDAGraphWrapper`；自动失效 `@support_torch_compile` / `torch._dynamo` 缓存，清理 PyTorch 按 Stream 缓存的 `32 MiB` cuBLASLt workspace，并在类重绑后自动调用 `runner.capture_model()` 主动重建图。
+
+使用内置脚本 [`examples/vllm_live_server.py`](examples/vllm_live_server.py) 一键启动支持热更的 vLLM V1 服务：
+
+```bash
+python3 examples/vllm_live_server.py \
+  --model /path/to/Qwen3-1.7B \
+  --port 18347 \
+  --max-model-len 2048 \
+  --gpu-memory-utilization 0.4
+```
+
+或在 Python 中直接包装 `vllm.LLM`：
+
+```python
+import os
+os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"  # 必须在 import vllm 前设置
+
+from vllm import LLM
+from liveinfer import VLLMAdapter, VLLMLiveEngine, make_live_server
+
+llm = LLM(
+    model="/path/to/Qwen3-1.7B",
+    compilation_config={"mode": 0, "cudagraph_mode": "FULL", "cudagraph_capture_sizes": [1, 2, 4, 8]},
+)
+adapter = VLLMAdapter(VLLMLiveEngine(llm))
+make_live_server(adapter, host="127.0.0.1", port=18347).serve_forever()
+```
+
+**vLLM V1 真机 GPU 实测（`vLLM 0.24.0`，`Qwen3-1.7B`，`CUDAGraphMode.FULL`，NVIDIA GB10）：**
+
+| 操作（`embed_tokens.weight` 显存指针全程不变） | 实测耗时 | 清图 / 重捕数 | 重绑对象数 | 显存漂移 / 验证结果 |
+|---|---:|---:|---:|---|
+| 冷启动加载（`vllm.LLM` + FULL CUDA Graphs） | `33.39 s` | — | — | 基准（`1×`） |
+| **Rung 1**（改 `scheduler.py` → `async_scheduler.py`） | **`230.79 ms`** | `0 / 0` | `1` | **快 `145×`**，Golden 100% 一致 |
+| **Rung 2 × 10**（连续 10 次改 `qwen3.py` 重载重捕） | **中位 `292.88 ms`**（`291.9–296.2`） | `3 / 3` | `58` | **快 `114×`**，**`0.00 MiB` 漂移**（恒定 `11,655.9 MiB`） |
+| **故障注入**（`SyntaxError` / 静默清零 Parity 门禁） | **`20.43 ms` / `362.18 ms`** | 自动恢复 | 自动恢复 | **HTTP `422` 自动回滚**，零停机 |
+| **内存回滚 → Gen 0** | **`81.32 ms`** | `3 / 3` | `59` | **快 `411×`**，Golden Token 完全恢复 |
+
+> **vLLM 适配边界说明**：进程内热更需开启 `VLLM_ENABLE_V1_MULTIPROCESSING=0`。建议热调阶段配合 `compilation_config={"mode": 0, "cudagraph_mode": "FULL"}` 或 `--enforce-eager` 以获得亚秒级 Rung-2 重载速度（开启完整 `torch.compile` 时亦可自动通过 `torch._dynamo.reset()` 生效，但需等待 Inductor 重编译）。预编译 C++/CUDA `.so` 扩展（如 `vllm._C`、FlashAttention C++）仍需冷启替换。
 
 ---
 
@@ -237,12 +286,17 @@ LiveInfer/
 │   ├── http_control.py                 # 无丢包 LiveWorker 与兼容 OpenAI 的 HTTP 服务 + /control/*
 │   ├── cli.py                          # `liveinfer-ctrl` 零依赖控制面 CLI
 │   └── adapters/
+│       ├── vllm_adapter.py             # 原生 vLLM V1 适配器（VLLMAdapter + VLLMLiveEngine，0.00 MiB 漂移）
 │       ├── generic_torch_adapter.py    # 一行代码接入任意 PyTorch / Triton 引擎的工厂适配器
 │       └── gb10infer_adapter.py        # 约 80 行旗舰参考适配器（对接 liuhao-labs/gb10infer）
-├── examples/toy_live_engine/           # 3 秒可运行演示引擎（CPU/GPU、Rung 1/2、422 自动回滚、Gen 0 恢复）
+├── examples/
+│   ├── toy_live_engine/                # 3 秒可运行演示引擎（CPU/GPU、Rung 1/2、422 自动回滚、Gen 0 恢复）
+│   └── vllm_live_server.py             # 开箱即用的 vLLM V1 热更新 HTTP 服务启动脚本
 ├── skills/infer-rsi-optimizer/         # 六维通用推理优化 Agent Skill + 优化手册 + rsi_eval.py
 ├── docs/case-studies/                  # GB10 Qwen4-35B-A3B 零损耗热更与闭环 RSI 完整实验报告
-└── tests/test_liveinfer.py             # 端到端单元测试与集成测试套件（5/5 PASS）
+└── tests/
+    ├── test_liveinfer.py               # 核心 DAG、Rung 0/1/2、故障注入、HTTP 排水与 CLI 测试套件
+    └── test_vllm_adapter.py            # 按需扫描、MRO 策略、主动重捕图与 VLLMAdapter 测试套件（8/8 PASS）
 ```
 
 ---

@@ -9,9 +9,38 @@ from pathlib import Path
 from .adapter import ReloadPolicy
 
 
-def discover_package_files(root: Path, package_name: str) -> dict[str, Path]:
-    """Map full module names (e.g. '<pkg>.ops') -> .py source paths under `root`."""
+def discover_package_files(
+    root: Path,
+    package_name: str,
+    *,
+    only_modules: frozenset[str] | None = None,
+) -> dict[str, Path]:
+    """Map full module names (e.g. '<pkg>.ops') -> .py source paths under `root`.
+
+    When `only_modules` is provided, resolve only those module names directly in O(|only_modules|)
+    time without recursively globbing the entire package tree (critical for large packages like vLLM).
+    """
     files: dict[str, Path] = {}
+    if only_modules is not None:
+        prefix = f"{package_name}."
+        for mod_name in sorted(only_modules):
+            if mod_name == package_name:
+                init_p = root / "__init__.py"
+                if init_p.is_file():
+                    files[mod_name] = init_p
+                continue
+            if not mod_name.startswith(prefix):
+                continue
+            subparts = mod_name[len(prefix) :].split(".")
+            py_p = root.joinpath(*subparts).with_suffix(".py")
+            if py_p.is_file():
+                files[mod_name] = py_p
+            else:
+                pkg_init = root.joinpath(*subparts, "__init__.py")
+                if pkg_init.is_file():
+                    files[mod_name] = pkg_init
+        return files
+
     for p in sorted(root.rglob("*.py")):
         rel = p.relative_to(root)
         if "__pycache__" in rel.parts:

@@ -68,7 +68,8 @@ LiveInfer strictly separates **long-lived state** (GPU weights, KV/PLE caches, l
                                   ▼
   ┌───────────────────────────────────────────────────────────────────────────┐
   │ EngineAdapter Protocol (~20–80 LOC per engine)                            │
-  │  • GenericPyTorchAdapter (any PyTorch/Triton engine)                      │
+  │  • VLLMAdapter (native vLLM V1: CudaGraphManager / CUDAGraphWrapper)      │
+  │  • GenericPyTorchAdapter (any custom PyTorch/Triton engine)               │
   │  • GB10InferAdapter (flagship reference for liuhao-labs/gb10infer)        │
   │  • Resident GPU Weights & KV Caches remain 100% untouched in VRAM         │
   └───────────────────────────────────────────────────────────────────────────┘
@@ -98,11 +99,11 @@ Observed output demonstrating Rung 1, Rung 2 with invariant weight memory pointe
 LiveInfer demo completed cleanly!
 ```
 
-Run the full test suite (AST DAG, Rung 0/1/2, 5 fault-injection classes, HTTP draining, CLI, and Skill evaluator):
+Run the full test suite (AST DAG, scoped vLLM discovery, Rung 0/1/2, eager CUDA Graph recapture, 5 fault-injection classes, HTTP draining, CLI, and Skill evaluator):
 
 ```bash
-PYTHONPATH=src:examples:. python3 -m unittest -v tests.test_liveinfer
-# Ran 5 tests in 3.858s — OK
+PYTHONPATH=src:examples:. python3 -m unittest -v tests.test_liveinfer tests.test_vllm_adapter
+# Ran 8 tests — OK
 ```
 
 ---
@@ -156,6 +157,54 @@ liveinfer-ctrl --url http://127.0.0.1:18347 rollback --generation 0
 ```
 
 For engines with custom CUDA Graph pools or custom telemetry counters, subclass `DefaultPyTorchAdapter`—see [`GB10InferAdapter`](src/liveinfer/adapters/gb10infer_adapter.py) (~80 LOC) as a complete production template.
+
+---
+
+## Native vLLM V1 Support (`VLLMAdapter` & `VLLMLiveEngine`)
+
+LiveInfer includes a native [`VLLMAdapter`](src/liveinfer/adapters/vllm_adapter.py) + [`VLLMLiveEngine`](src/liveinfer/adapters/vllm_adapter.py) that attaches sub-second in-process hot-reloading directly to **vLLM V1** (`VLLM_ENABLE_V1_MULTIPROCESSING=0`):
+
+- **Scoped Auto-Discovery (`< 1 ms`)**: Walks the live model's `nn.Module` hierarchy and MRO base classes (`Scheduler` / `AsyncScheduler`, `Sampler`, loaded model + layer modules) without globbing vLLM's 2,000+ unrelated source files.
+- **Zero-Leak CUDA Graph Teardown & Eager Recapture**: Supports both vLLM 0.24+ `ModelCudaGraphManager` and `CUDAGraphWrapper`, resets `@support_torch_compile` / `torch._dynamo` caches when compiled, clears PyTorch's per-stream cuBLASLt workspace cache (`32 MiB/stream` on fresh `graph_capture()` streams), and eagerly runs `runner.capture_model()` after class rebinding.
+
+Launch any local or HuggingFace model with the bundled [`examples/vllm_live_server.py`](examples/vllm_live_server.py):
+
+```bash
+python3 examples/vllm_live_server.py \
+  --model /path/to/Qwen3-1.7B \
+  --port 18347 \
+  --max-model-len 2048 \
+  --gpu-memory-utilization 0.4
+```
+
+Or wrap `vllm.LLM` directly in Python:
+
+```python
+import os
+os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"  # must be set before importing vllm
+
+from vllm import LLM
+from liveinfer import VLLMAdapter, VLLMLiveEngine, make_live_server
+
+llm = LLM(
+    model="/path/to/Qwen3-1.7B",
+    compilation_config={"mode": 0, "cudagraph_mode": "FULL", "cudagraph_capture_sizes": [1, 2, 4, 8]},
+)
+adapter = VLLMAdapter(VLLMLiveEngine(llm))
+make_live_server(adapter, host="127.0.0.1", port=18347).serve_forever()
+```
+
+**Real GPU Verification (`vLLM 0.24.0`, `Qwen3-1.7B`, `CUDAGraphMode.FULL`, NVIDIA GB10):**
+
+| Operation (Resident `embed_tokens.weight` Pointer Invariant) | Latency | Graphs Cleared / Recaptured | Objects Rebound | VRAM Drift / Outcome |
+|---|---:|---:|---:|---|
+| Cold Boot (`vllm.LLM` + FULL CUDA Graphs) | `33.39 s` | — | — | Baseline (`1×`) |
+| **Rung 1** (edit `scheduler.py` → `async_scheduler.py`) | **`230.79 ms`** | `0 / 0` | `1` | **`145×` faster**, golden bit-exact |
+| **Rung 2 × 10** (edit `qwen3.py` × 10 consecutive reloads) | **`292.88 ms` median** (`291.9–296.2`) | `3 / 3` | `58` | **`114×` faster**, **`0.00 MiB` VRAM drift** (`11,655.9 MiB` flat) |
+| **Fault Injection** (`SyntaxError` / silent zeroing parity gate) | **`20.43 ms` / `362.18 ms`** | auto-restored | auto-restored | **HTTP `422` auto-rollback**, zero downtime |
+| **In-Memory Rollback → Gen 0** | **`81.32 ms`** | `3 / 3` | `59` | **`411×` faster**, golden tokens restored |
+
+> **Scope note for vLLM**: In-process hot-reload requires `VLLM_ENABLE_V1_MULTIPROCESSING=0`. Use `compilation_config={"mode": 0, "cudagraph_mode": "FULL"}` or `--enforce-eager` for sub-second Rung-2 reloads (full TorchInductor mode works via `torch._dynamo.reset()` but incurs Inductor recompile time). Precompiled C++/CUDA `.so` kernels (`vllm._C`, FlashAttention C++) remain cold-restart only.
 
 ---
 
@@ -237,12 +286,17 @@ LiveInfer/
 │   ├── http_control.py                 # Zero-drop LiveWorker & OpenAI-compatible HTTP server + /control/*
 │   ├── cli.py                          # `liveinfer-ctrl` zero-dependency control plane CLI
 │   └── adapters/
+│       ├── vllm_adapter.py             # Native vLLM V1 adapter (VLLMAdapter + VLLMLiveEngine, 0.00 MiB leak)
 │       ├── generic_torch_adapter.py    # 1-call adapter factory for any PyTorch/Triton engine
 │       └── gb10infer_adapter.py        # ~80-LOC flagship reference adapter for liuhao-labs/gb10infer
-├── examples/toy_live_engine/           # 3-second runnable demo (CPU/GPU, Rung 1/2, 422 rollback, Gen 0 restore)
+├── examples/
+│   ├── toy_live_engine/                # 3-second runnable demo (CPU/GPU, Rung 1/2, 422 rollback, Gen 0 restore)
+│   └── vllm_live_server.py             # Ready-to-run live hot-reloadable vLLM V1 HTTP server
 ├── skills/infer-rsi-optimizer/         # Multi-objective Agent Skill + optimization playbook + rsi_eval.py
 ├── docs/case-studies/                  # Full GB10 Qwen4-35B-A3B live hot-reload & RSI benchmark report
-└── tests/test_liveinfer.py             # End-to-end unit & integration suite (5/5 PASS)
+└── tests/
+    ├── test_liveinfer.py               # Core DAG, Rung 0/1/2, fault-injection, HTTP drain & CLI suite
+    └── test_vllm_adapter.py            # Scoped discovery, MRO policy, eager recapture & VLLMAdapter suite (8/8 PASS)
 ```
 
 ---
