@@ -195,15 +195,19 @@ Six bit-exact optimizations emerged across 12 live iterations (`unrolled draft C
 
 <sub>¹ Across 4 consecutive C8 waves (`[173.33, 206.80, 43.30, 191.33] tok/s`), Wave 3 hit a shared-host background preemption (`37,627 ms` TTFT); uncontended waves peaked at `206.80 tok/s` and `248.84 ms` TTFT.</sub>
 
-### 3. Architectural Comparison: LiveInfer vs. Cold-Restart vLLM & RSInfer
+### 3. How LiveInfer Differs from vLLM Reload Mechanisms & RSInfer
 
-| Dimension | **LiveInfer** | Traditional Cold-Restart (vLLM / Custom) | RSInfer (vLLM-coupled) |
-|---|---|---|---|
-| **Engine Scope** | **Engine-agnostic** (any Python/PyTorch/Triton engine via `EngineAdapter`) | Engine-specific | Coupled to vLLM worker wrappers |
-| **Code Mutation Latency** | **`0.25 s`** (Rung 1) / **`0.38–0.51 s`** (Rung 2) | `43 – 65 s` (35B weight reload) | ~`2 – 5 s` (multi-process bridge) |
-| **Hot-Path Runtime Cost** | **0 proxies, 0 locks (`-0.03% ~ -0.18%`)** | None (no hot-reload) | Control bridge / worker serialization |
-| **CUDA Graph Lifecycle** | Explicit pool clear & rebuild (**`0.00 MiB`** leak over 10×) | Process exit | Depends on vLLM graph pool lifecycle |
-| **Parity Gate & Auto-Rollback** | Built-in atomic staging + golden token check (`22–459 ms`) | Manual git revert + restart | Rollback limited by engine nondeterminism |
+A common question is *"Doesn't vLLM already support reloading?"* — yes, for **weights** and **weight-cached restarts**, which solve different problems from **in-process code/kernel hot-reload**:
+
+| Dimension | **LiveInfer** | vLLM `reload_weights` / Sleep Mode | vLLM `preload` (`--load-format ipc_cache`) | RSInfer (vLLM-coupled) |
+|---|---|---|---|---|
+| **What Gets Updated** | **In-process scheduler, model layers & Triton kernels** | **Model weights / LoRA** (code & graph stay fixed) | Engine code via **full process restart** | Engine mutations via vLLM worker wrappers |
+| **Process Restart Required?** | **No** (weights & KV cache stay resident in VRAM) | No (in-place weight overwrite) | **Yes** (skips disk read via CUDA IPC, still re-runs init/KV profiling/graph capture) | Coupled to vLLM multi-process bridge |
+| **Scheduler Edit Clears CUDA Graphs?** | **No (Rung 1: `0` graphs cleared, `~250 ms`)** | N/A | Yes (full graph recapture on restart) | Depends on worker lifecycle |
+| **Kernel / Layer Edit Latency** | **`0.38 – 0.51 s`** (Rung 2, `0.00 MiB` leak over 10×) | Not supported | Seconds to tens of seconds (cold engine init) | ~`2 – 5 s` |
+| **Hot-Path Runtime Cost** | **0 proxies, 0 locks (`-0.03% ~ -0.18%`)** | None | None | Control bridge / worker serialization |
+| **Parity Gate & Auto-Rollback** | **Built-in atomic staging + HTTP `422` rollback (`22–459 ms`)** | None | Process crashes on bad patch | Limited by engine nondeterminism |
+| **Engine Scope** | **Engine-agnostic** (any Python/PyTorch/Triton engine via `EngineAdapter`) | vLLM only | vLLM only | vLLM only |
 
 ---
 
